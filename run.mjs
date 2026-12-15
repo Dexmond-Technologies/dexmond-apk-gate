@@ -47,9 +47,36 @@ export function validateApiUrl(rawUrl) {
   return cleaned;
 }
 
+export function scrubSecrets(text, secrets = []) {
+  let out = String(text == null ? '' : text);
+  for (const s of secrets) {
+    if (typeof s === 'string' && s.length >= 6) {
+      out = out.split(s).join('[REDACTED]');
+    }
+  }
+  return out.replace(/\b(?:dxk?_(?:live|test)_[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]');
+}
+
 export function safeWriteFileSync(absPath, content, workspaceRoot) {
   const realRoot = fs.realpathSync(workspaceRoot);
+  const relFromRoot = path.relative(realRoot, path.resolve(absPath));
+  if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+    throw new Error(`Output path escapes workspace root: ${absPath}`);
+  }
   const parentDir = path.dirname(absPath);
+  // Walk existing parent components to reject symlinks before creating missing subdirs
+  const relParentParts = path.relative(realRoot, path.resolve(parentDir)).split(path.sep).filter(Boolean);
+  let cursor = realRoot;
+  for (const seg of relParentParts) {
+    cursor = path.join(cursor, seg);
+    if (fs.existsSync(cursor)) {
+      if (fs.lstatSync(cursor).isSymbolicLink()) {
+        throw new Error(`Output directory escapes workspace root via symlink: ${absPath}`);
+      }
+    } else {
+      fs.mkdirSync(cursor, { recursive: true });
+    }
+  }
   const realParent = fs.realpathSync(parentDir);
   const relParent = path.relative(realRoot, realParent);
   if (relParent.startsWith('..') || path.isAbsolute(relParent)) {
@@ -88,6 +115,9 @@ const DANGEROUS_PERMISSIONS = [
 function resolveWorkspacePath(relPath, workspaceRoot) {
   if (!relPath || typeof relPath !== 'string') {
     throw new Error('apk_path is required.');
+  }
+  if (/[\0\r\n]/.test(relPath)) {
+    throw new Error('Control characters rejected in path.');
   }
   const abs = path.resolve(workspaceRoot, relPath);
   const rel = path.relative(workspaceRoot, abs);
@@ -332,10 +362,14 @@ async function runHosted(apkBuf, filename, apiUrl, apiKey, signReceipt) {
   if (apkBuf.length > MAX_HOSTED_APK_BYTES) {
     throw new Error(`APK size (${apkBuf.length} bytes) exceeds hosted B-13 limit (${MAX_HOSTED_APK_BYTES} bytes).`);
   }
+  if (/[\r\n\0]/.test(String(apiKey || ''))) {
+    throw new Error('Control characters rejected in APK_GATE_API_KEY.');
+  }
   const safeBase = validateApiUrl(apiUrl);
   const url = `${safeBase}/v1/execute`;
   const res = await fetch(url, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       'X-API-Key': apiKey,
@@ -354,7 +388,7 @@ async function runHosted(apkBuf, filename, apiUrl, apiKey, signReceipt) {
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data) {
-    throw new Error(`Hosted B-13 API returned HTTP ${res.status}: ${JSON.stringify(data || {})}`);
+    throw new Error(scrubSecrets(`Hosted B-13 API returned HTTP ${res.status}: ${JSON.stringify(data || {})}`, [apiKey]));
   }
   const result = data.result || data;
   return {
@@ -455,7 +489,7 @@ async function main() {
 const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isEntrypoint) {
   main().catch((err) => {
-    console.error(`[dexmond-apk-gate] ERROR: ${err.message}`);
+    console.error(`[dexmond-apk-gate] ERROR: ${scrubSecrets(err.message, [process.env.APK_GATE_API_KEY])}`);
     process.exit(2);
   });
 }
