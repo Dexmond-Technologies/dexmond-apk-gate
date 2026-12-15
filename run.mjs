@@ -235,6 +235,9 @@ export function inspectApkLocal(apkBuf, filename) {
     const extraLen = apkBuf.readUInt16LE(pos + 30);
     const commentLen = apkBuf.readUInt16LE(pos + 32);
     const localHeaderOff = apkBuf.readUInt32LE(pos + 42);
+    if (pos + 46 + nameLen + extraLen + commentLen > apkBuf.length) {
+      throw new Error('Malformed APK archive: Central Directory entry exceeds archive bounds.');
+    }
     const name = apkBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
     totalUncompressed += uncompSize;
     totalCompressed += compSize;
@@ -257,18 +260,46 @@ export function inspectApkLocal(apkBuf, filename) {
   const nscEntries = [];
   const v1SigFiles = [];
   const traversalEntries = [];
+  const seenNames = new Set();
+  const duplicateEntries = new Set();
 
   for (const e of entries) {
-    if (e.name.startsWith('/') || e.name.includes('..\\') || e.name.split('/').includes('..')) {
+    const normalizedName = e.name.replace(/\\/g, '/');
+    const segments = normalizedName.split('/');
+    if (
+      e.name.includes('\0') ||
+      normalizedName.startsWith('/') ||
+      /^[A-Za-z]:/.test(normalizedName) ||
+      segments.includes('..')
+    ) {
       traversalEntries.push(e.name);
       continue;
     }
-    if (e.name === 'AndroidManifest.xml') manifestEntry = e;
-    else if (/^classes\d*\.dex$/.test(e.name)) dexEntries.push(e);
-    else if (/^res\/xml\/.*network.*security.*\.xml$/i.test(e.name)) nscEntries.push(e);
-    else if (/^META-INF\/[^/]+\.(RSA|DSA|EC)$/i.test(e.name)) v1SigFiles.push(e.name);
+    if (seenNames.has(normalizedName)) {
+      duplicateEntries.add(normalizedName);
+    } else {
+      seenNames.add(normalizedName);
+    }
+    if (normalizedName === 'AndroidManifest.xml') {
+      if (!manifestEntry) manifestEntry = e;
+    } else if (/^classes\d*\.dex$/.test(normalizedName)) {
+      dexEntries.push(e);
+    } else if (/^res\/xml\/.*network.*security.*\.xml$/i.test(normalizedName)) {
+      nscEntries.push(e);
+    } else if (/^META-INF\/[^/]+\.(RSA|DSA|EC)$/i.test(normalizedName)) {
+      v1SigFiles.push(e.name);
+    }
   }
 
+  if (duplicateEntries.size > 0) {
+    const sample = Array.from(duplicateEntries).slice(0, 5).join(', ');
+    findings.push({
+      severity: 'critical',
+      code: 'APK_DUPLICATE_ZIP_ENTRY',
+      message: `Detected ${duplicateEntries.size} duplicate ZIP entry(ies) (${sample}) — potential Master Key / Janus parser differential attack.`,
+    });
+    riskScore += 50;
+  }
   if (traversalEntries.length > 0) {
     findings.push({ severity: 'critical', code: 'APK_ZIP_SLIP_PATH_TRAVERSAL', message: `Detected ${traversalEntries.length} path-traversal archive entry(ies).` });
     riskScore += 45;
@@ -284,7 +315,15 @@ export function inspectApkLocal(apkBuf, filename) {
 
   if (manifestEntry && totalUncompressed <= MAX_TOTAL_UNCOMPRESSED && ratio <= MAX_RATIO) {
     const manifestBuf = readEntryBuffer(apkBuf, manifestEntry, 2 * 1024 * 1024);
-    if (manifestBuf) {
+    if (!manifestBuf) {
+      findings.push({
+        severity: 'high',
+        code: 'APK_ENTRY_UNREADABLE_OR_OVERSIZED',
+        message: 'AndroidManifest.xml could not be inflated or exceeded 2 MiB local scan limit (fail-closed guard).',
+        location: 'AndroidManifest.xml',
+      });
+      riskScore += 25;
+    } else {
       const text = extractManifestStrings(manifestBuf);
       for (const rule of DANGEROUS_PERMISSIONS) {
         if (text.includes(rule.perm)) {
@@ -319,7 +358,16 @@ export function inspectApkLocal(apkBuf, filename) {
 
   for (const nsc of nscEntries.slice(0, 4)) {
     const nscBuf = readEntryBuffer(apkBuf, nsc, 64 * 1024);
-    if (!nscBuf) continue;
+    if (!nscBuf) {
+      findings.push({
+        severity: 'high',
+        code: 'APK_ENTRY_UNREADABLE_OR_OVERSIZED',
+        message: `${nsc.name} could not be inflated or exceeded 64 KiB scan limit (fail-closed guard).`,
+        location: nsc.name,
+      });
+      riskScore += 15;
+      continue;
+    }
     const nscText = extractManifestStrings(nscBuf);
     if (/cleartextTrafficPermitted\s*=\s*["']true["']/i.test(nscText)) {
       findings.push({ severity: 'high', code: 'ANDROID_NSC_CLEARTEXT_PERMITTED', message: `${nsc.name} permits cleartext HTTP traffic.`, location: nsc.name });
@@ -332,8 +380,17 @@ export function inspectApkLocal(apkBuf, filename) {
   }
 
   for (const dex of dexEntries.slice(0, 2)) {
-    const dexBuf = readEntryBuffer(apkBuf, dex, 256 * 1024);
-    if (!dexBuf) continue;
+    const dexBuf = readEntryBuffer(apkBuf, dex, 4 * 1024 * 1024);
+    if (!dexBuf) {
+      findings.push({
+        severity: 'high',
+        code: 'APK_ENTRY_UNREADABLE_OR_OVERSIZED',
+        message: `${dex.name} could not be inflated or exceeded 4 MiB local scan limit (fail-closed guard).`,
+        location: dex.name,
+      });
+      riskScore += 20;
+      continue;
+    }
     const s = dexBuf.toString('latin1');
     if (s.includes('addJavascriptInterface') && s.includes('setJavaScriptEnabled')) {
       findings.push({ severity: 'high', code: 'ANDROID_WEBVIEW_JS_BRIDGE', message: `${dex.name} uses addJavascriptInterface with setJavaScriptEnabled.`, location: dex.name });
@@ -410,18 +467,29 @@ function writeGhOutput(pairs) {
   fs.appendFileSync(outPath, lines.join('\n') + '\n', 'utf8');
 }
 
-function writeStepSummary(report) {
+export function escapeMarkdownSummaryCell(value) {
+  return String(value ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/([\\`*_[\]()|!#])/g, '\\$1');
+}
+
+export function writeStepSummary(report) {
   const sumPath = process.env.GITHUB_STEP_SUMMARY;
   if (!sumPath) return;
   const rows = report.findings.length
-    ? report.findings.map((f) => `| \`${String(f.severity || '').toUpperCase().replace(/[\r\n|`]/g, ' ')}\` | \`${String(f.code || '').replace(/[\r\n|`]/g, ' ')}\` | ${String(f.message || '').replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|')} |`).join('\n')
+    ? report.findings.map((f) => `| \`${escapeMarkdownSummaryCell(String(f.severity || '').toUpperCase())}\` | \`${escapeMarkdownSummaryCell(f.code || '')}\` | ${escapeMarkdownSummaryCell(f.message || '')} |`).join('\n')
     : '| `PASS` | `CLEAN` | No security issues detected |';
-  const safeFilename = String(report.filename || '').replace(/[\r\n`]/g, ' ');
+  const safeFilename = escapeMarkdownSummaryCell(report.filename || '');
+  const safeVerdict = escapeMarkdownSummaryCell(report.verdict || '');
+  const safeMode = escapeMarkdownSummaryCell(report.mode || '');
   const md = [
-    `## Dexmond APK Security Gate (\`${report.mode}\`)`,
-    `- **APK:** \`${safeFilename}\` (\`sha256:${report.sha256.slice(0, 16)}...\`)`,
-    `- **Verdict:** **${report.verdict}** (Risk Score: **${report.risk_score}/100**, Findings: **${report.findings.length}**)`,
-    report.proof_receipt ? `- **Compliance Proof:** \`${report.proof_receipt.signature_alg}\` (\`${report.proof_receipt.proof_key_id}\`)` : '',
+    `## Dexmond APK Security Gate (\`${safeMode}\`)`,
+    `- **APK:** \`${safeFilename}\` (\`sha256:${escapeMarkdownSummaryCell(String(report.sha256 || '').slice(0, 16))}...\`)`,
+    `- **Verdict:** **${safeVerdict}** (Risk Score: **${Number(report.risk_score) || 0}/100**, Findings: **${report.findings.length}**)`,
+    report.proof_receipt ? `- **Compliance Proof:** \`${escapeMarkdownSummaryCell(report.proof_receipt.signature_alg)}\` (\`${escapeMarkdownSummaryCell(report.proof_receipt.proof_key_id)}\`)` : '',
     '',
     '| Severity | Rule | Finding |',
     '|---|---|---|',
