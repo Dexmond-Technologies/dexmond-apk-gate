@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { inspectApkLocal, validateApiUrl, safeWriteFileSync } from './run.mjs';
+import { inspectApkLocal, validateApiUrl, safeWriteFileSync, scrubSecrets } from './run.mjs';
 
 function makeStoredZip(files) {
   const localParts = [];
@@ -110,6 +110,12 @@ test('dexmond-apk-gate enforces HTTPS api_url and refuses symlink SARIF clobber'
     fs.symlinkSync(target, sym);
     assert.throws(() => safeWriteFileSync(sym, '{}', tmpDir), /Refusing to overwrite symlink/);
     assert.equal(fs.readFileSync(target, 'utf8'), 'keep-intact');
+    // Nested non-existent subdir inside workspace succeeds cleanly
+    const nested = path.join(tmpDir, 'reports', 'apk', 'out.sarif');
+    safeWriteFileSync(nested, '{"ok":true}', tmpDir);
+    assert.equal(fs.readFileSync(nested, 'utf8'), '{"ok":true}');
+    // Secret scrubbing strips API keys from error messages
+    assert.equal(scrubSecrets('HTTP 500 dx_live_testsecret123456', ['dx_live_testsecret123456']), 'HTTP 500 [REDACTED]');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
