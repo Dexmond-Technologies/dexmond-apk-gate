@@ -13,13 +13,59 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
+const ACTION_VERSION = '1.0.1';
+const USER_AGENT = `dexmond-apk-gate/${ACTION_VERSION}`;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const SEV_RANK = { none: 99, critical: 4, high: 3, medium: 2, low: 1 };
 const MAX_HOSTED_APK_BYTES = 7 * 1024 * 1024;
+const MAX_LOCAL_APK_BYTES = 100 * 1024 * 1024; // 100 MiB memory guard before readFileSync
 const MAX_ENTRIES = 5000;
 const MAX_TOTAL_UNCOMPRESSED = 256 * 1024 * 1024;
 const MAX_RATIO = 100;
 const APK_SIG_BLOCK_MAGIC = Buffer.from('APK Sig Block 42', 'ascii');
+
+export function validateApiUrl(rawUrl) {
+  const cleaned = String(rawUrl || 'https://api.dexmond.com').trim().replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`Invalid api_url: "${cleaned}"`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Refusing api_url containing embedded credentials.');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('Refusing api_url containing query string or fragment.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(host))) {
+    throw new Error(`Refusing non-HTTPS api_url "${cleaned}" (only https:// or loopback http:// is allowed).`);
+  }
+  return cleaned;
+}
+
+export function safeWriteFileSync(absPath, content, workspaceRoot) {
+  const realRoot = fs.realpathSync(workspaceRoot);
+  const parentDir = path.dirname(absPath);
+  const realParent = fs.realpathSync(parentDir);
+  const relParent = path.relative(realRoot, realParent);
+  if (relParent.startsWith('..') || path.isAbsolute(relParent)) {
+    throw new Error(`Output directory escapes workspace root via symlink: ${absPath}`);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(absPath);
+  } catch {
+    st = null;
+  }
+  if (st && st.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink output path: ${absPath}`);
+  }
+  fs.writeFileSync(absPath, content, 'utf8');
+}
 
 const DANGEROUS_PERMISSIONS = [
   { perm: 'android.permission.BIND_ACCESSIBILITY_SERVICE', severity: 'critical', weight: 25, reason: 'Full UI automation and screen reading privilege.' },
@@ -118,7 +164,7 @@ export function buildSarif(findings, filename) {
         tool: {
           driver: {
             name: 'dexmond-apk-gate',
-            version: '1.0.0',
+            version: ACTION_VERSION,
             informationUri: 'https://dexmond.com/apk-gate.html',
             rules: Array.from(rulesMap.values()),
           },
@@ -286,12 +332,14 @@ async function runHosted(apkBuf, filename, apiUrl, apiKey, signReceipt) {
   if (apkBuf.length > MAX_HOSTED_APK_BYTES) {
     throw new Error(`APK size (${apkBuf.length} bytes) exceeds hosted B-13 limit (${MAX_HOSTED_APK_BYTES} bytes).`);
   }
-  const url = `${apiUrl.replace(/\/+$/, '')}/v1/execute`;
+  const safeBase = validateApiUrl(apiUrl);
+  const url = `${safeBase}/v1/execute`;
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-API-Key': apiKey,
+      'User-Agent': USER_AGENT,
     },
     body: JSON.stringify({
       service: 'B-13',
@@ -302,6 +350,7 @@ async function runHosted(apkBuf, filename, apiUrl, apiKey, signReceipt) {
         include_sarif: true,
       },
     }),
+    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30_000) : undefined,
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data) {
@@ -331,11 +380,12 @@ function writeStepSummary(report) {
   const sumPath = process.env.GITHUB_STEP_SUMMARY;
   if (!sumPath) return;
   const rows = report.findings.length
-    ? report.findings.map((f) => `| \`${f.severity.toUpperCase()}\` | \`${f.code}\` | ${f.message.replace(/\|/g, '\\|')} |`).join('\n')
+    ? report.findings.map((f) => `| \`${String(f.severity || '').toUpperCase().replace(/[\r\n|`]/g, ' ')}\` | \`${String(f.code || '').replace(/[\r\n|`]/g, ' ')}\` | ${String(f.message || '').replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|')} |`).join('\n')
     : '| `PASS` | `CLEAN` | No security issues detected |';
+  const safeFilename = String(report.filename || '').replace(/[\r\n`]/g, ' ');
   const md = [
     `## Dexmond APK Security Gate (\`${report.mode}\`)`,
-    `- **APK:** \`${report.filename}\` (\`sha256:${report.sha256.slice(0, 16)}...\`)`,
+    `- **APK:** \`${safeFilename}\` (\`sha256:${report.sha256.slice(0, 16)}...\`)`,
     `- **Verdict:** **${report.verdict}** (Risk Score: **${report.risk_score}/100**, Findings: **${report.findings.length}**)`,
     report.proof_receipt ? `- **Compliance Proof:** \`${report.proof_receipt.signature_alg}\` (\`${report.proof_receipt.proof_key_id}\`)` : '',
     '',
@@ -361,15 +411,24 @@ async function main() {
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error(`Refusing non-regular file or symlink: ${apkRel}`);
   }
-  const apkBuf = fs.readFileSync(absApk);
-  const filename = path.basename(absApk);
+  const realRoot = fs.realpathSync(workspaceRoot);
+  const realApk = fs.realpathSync(absApk);
+  const relApk = path.relative(realRoot, realApk);
+  if (relApk.startsWith('..') || path.isAbsolute(relApk)) {
+    throw new Error(`APK path escapes workspace root via symlink: ${apkRel}`);
+  }
+  if (st.size > MAX_LOCAL_APK_BYTES) {
+    throw new Error(`APK size (${st.size} bytes) exceeds local memory guard (${MAX_LOCAL_APK_BYTES} bytes).`);
+  }
+  const apkBuf = fs.readFileSync(realApk);
+  const filename = path.basename(realApk);
 
   const report = apiKey
     ? await runHosted(apkBuf, filename, apiUrl, apiKey, signReceipt)
     : inspectApkLocal(apkBuf, filename);
 
   const absSarif = resolveWorkspacePath(sarifRel, workspaceRoot);
-  fs.writeFileSync(absSarif, JSON.stringify(report.sarif, null, 2), 'utf8');
+  safeWriteFileSync(absSarif, JSON.stringify(report.sarif, null, 2), workspaceRoot);
 
   writeGhOutput({
     risk_score: report.risk_score,
@@ -393,7 +452,8 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
   main().catch((err) => {
     console.error(`[dexmond-apk-gate] ERROR: ${err.message}`);
     process.exit(2);

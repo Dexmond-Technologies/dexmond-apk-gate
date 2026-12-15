@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inspectApkLocal } from './run.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { inspectApkLocal, validateApiUrl, safeWriteFileSync } from './run.mjs';
 
 function makeStoredZip(files) {
   const localParts = [];
@@ -90,4 +93,24 @@ test('dexmond-apk-gate passes hardened signed release APK with LOW_RISK', () => 
   assert.equal(rep.verdict, 'LOW_RISK');
   assert.equal(rep.risk_score, 0);
   assert.equal(rep.findings.length, 0);
+});
+
+test('dexmond-apk-gate enforces HTTPS api_url and refuses symlink SARIF clobber', () => {
+  assert.equal(validateApiUrl('https://api.dexmond.com/'), 'https://api.dexmond.com');
+  assert.equal(validateApiUrl('http://127.0.0.1:8787'), 'http://127.0.0.1:8787');
+  assert.throws(() => validateApiUrl('http://evil.example.com'), /Refusing non-HTTPS/);
+  assert.throws(() => validateApiUrl('https://user:pass@api.dexmond.com'), /embedded credentials/);
+  assert.throws(() => validateApiUrl('https://api.dexmond.com?x=1'), /query string/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dx-apk-sec-'));
+  try {
+    const target = path.join(tmpDir, 'victim.txt');
+    const sym = path.join(tmpDir, 'out.sarif');
+    fs.writeFileSync(target, 'keep-intact', 'utf8');
+    fs.symlinkSync(target, sym);
+    assert.throws(() => safeWriteFileSync(sym, '{}', tmpDir), /Refusing to overwrite symlink/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'keep-intact');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
